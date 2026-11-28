@@ -26,7 +26,7 @@ use nautilus_model::{
         QuoteTick,
         option_chain::{OptionChainSlice, OptionGreeks, OptionStrikeData, StrikeRange},
     },
-    enums::OptionKind,
+    enums::{GreeksConvention, OptionKind},
     identifiers::{InstrumentId, OptionSeriesId},
     types::Price,
 };
@@ -45,6 +45,7 @@ use super::{
 pub struct OptionChainAggregator {
     /// The option series identifier for this aggregator.
     series_id: OptionSeriesId,
+    greeks_convention: Option<GreeksConvention>,
     /// Defines which strikes to include in the active set.
     strike_range: StrikeRange,
     /// Tracks the current ATM price from market data events.
@@ -85,8 +86,19 @@ impl OptionChainAggregator {
         atm_tracker: AtmTracker,
         instruments: HashMap<InstrumentId, (Price, OptionKind)>,
     ) -> Self {
+        Self::new_with_greeks_convention(series_id, strike_range, atm_tracker, instruments, None)
+    }
+
+    pub(crate) fn new_with_greeks_convention(
+        series_id: OptionSeriesId,
+        strike_range: StrikeRange,
+        atm_tracker: AtmTracker,
+        instruments: HashMap<InstrumentId, (Price, OptionKind)>,
+        greeks_convention: Option<GreeksConvention>,
+    ) -> Self {
         let mut aggregator = Self {
             series_id,
+            greeks_convention,
             strike_range,
             atm_tracker,
             instruments,
@@ -103,6 +115,11 @@ impl OptionChainAggregator {
         // No Greeks exist at construction, so a `Delta` range resolves to its ATM fallback.
         aggregator.recompute_active_set();
         aggregator
+    }
+
+    pub(crate) fn accepts_greeks(&self, greeks: &OptionGreeks) -> bool {
+        self.greeks_convention
+            .is_none_or(|selected| greeks.convention == selected)
     }
 
     /// Returns a mutable reference to the ATM tracker.
@@ -443,6 +460,9 @@ impl OptionChainAggregator {
     /// the greeks are stored in `pending_greeks` and will be attached when
     /// the first quote arrives.
     pub fn update_greeks(&mut self, greeks: &OptionGreeks) {
+        if !self.accepts_greeks(greeks) {
+            return;
+        }
         if self.is_expired(greeks.ts_event) {
             log::warn!(
                 "Dropping greeks for {}, series {} expired at {}",
@@ -820,6 +840,37 @@ mod tests {
         let data = agg.get_call_greeks_from_buffer(&strike);
         assert!(data.is_some());
         assert_eq!(data.unwrap().delta, 0.55);
+    }
+
+    #[rstest]
+    #[case(GreeksConvention::BlackScholes, GreeksConvention::PriceAdjusted)]
+    #[case(GreeksConvention::PriceAdjusted, GreeksConvention::BlackScholes)]
+    fn test_pinned_greeks_ignore_other_convention(
+        #[case] selected: GreeksConvention,
+        #[case] other: GreeksConvention,
+    ) {
+        let (mut agg, call_id, _) = make_aggregator();
+        agg.greeks_convention = Some(selected);
+        agg.update_quote(&make_quote(call_id, "100.00", "101.00"));
+        let mut greeks = OptionGreeks {
+            instrument_id: call_id,
+            convention: selected,
+            greeks: OptionGreekValues {
+                delta: 0.55,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        agg.update_greeks(&greeks);
+        greeks.convention = other;
+        greeks.greeks.delta = 0.1;
+        agg.update_greeks(&greeks);
+        assert_eq!(
+            agg.get_call_greeks_from_buffer(&Price::from("50000"))
+                .unwrap()
+                .delta,
+            0.55
+        );
     }
 
     #[rstest]
@@ -1786,5 +1837,74 @@ mod tests {
 
         // Greeks unchanged -> stable set -> no-op suppressed (cooldown disabled).
         assert!(agg.check_rebalance(now()).is_none());
+    }
+
+    #[rstest]
+    #[case(false)]
+    #[case(true)]
+    fn test_delta_pinned_convention_arrival_order_invariance(#[case] pa_first: bool) {
+        let strikes = [45000, 50000, 55000];
+        let mut instruments = HashMap::new();
+        for s in strikes {
+            let strike = Price::from(&s.to_string());
+            instruments.insert(option_id(s, OptionKind::Call), (strike, OptionKind::Call));
+            instruments.insert(option_id(s, OptionKind::Put), (strike, OptionKind::Put));
+        }
+        let mut agg = OptionChainAggregator::new_with_greeks_convention(
+            make_series_id(),
+            StrikeRange::Delta {
+                target: 0.30,
+                tolerance: 0.03,
+            },
+            AtmTracker::new(),
+            instruments,
+            Some(GreeksConvention::BlackScholes),
+        );
+        agg.set_hysteresis(0.0);
+        agg.set_cooldown_ns(DurationNanos::default());
+        set_atm_via_greeks(&mut agg, 50000.0);
+        agg.recompute_active_set();
+
+        let entries = [
+            (45000, OptionKind::Call, 0.55, 0.30),
+            (45000, OptionKind::Put, -0.55, -0.55),
+            (50000, OptionKind::Call, 0.45, 0.12),
+            (50000, OptionKind::Put, -0.45, -0.45),
+            (55000, OptionKind::Call, 0.30, 0.10),
+            (55000, OptionKind::Put, -0.12, -0.30),
+        ];
+        for (strike, kind, bs_delta, pa_delta) in entries {
+            let id = option_id(strike, kind);
+            agg.update_quote(&make_quote(id, "100.00", "101.00"));
+            let mut order = [
+                (GreeksConvention::BlackScholes, bs_delta),
+                (GreeksConvention::PriceAdjusted, pa_delta),
+            ];
+            if pa_first {
+                order.reverse();
+            }
+            for (conv, delta) in order {
+                agg.update_greeks(&OptionGreeks {
+                    instrument_id: id,
+                    convention: conv,
+                    greeks: OptionGreekValues {
+                        delta,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                });
+            }
+        }
+
+        let active = agg.recompute_active_set();
+        assert_eq!(active.len(), 2);
+        assert!(active.contains(&option_id(55000, OptionKind::Call)));
+        assert!(active.contains(&option_id(55000, OptionKind::Put)));
+        assert_eq!(
+            agg.get_call_greeks_from_buffer(&Price::from("55000"))
+                .unwrap()
+                .delta,
+            0.30
+        );
     }
 }

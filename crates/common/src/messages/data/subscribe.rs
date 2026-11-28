@@ -17,11 +17,11 @@ use std::num::NonZeroUsize;
 
 use nautilus_core::{
     Params, UUID4, UnixNanos,
-    correctness::{CorrectnessResult, check_positive_u64},
+    correctness::{CorrectnessError, CorrectnessResult, check_positive_u64},
 };
 use nautilus_model::{
     data::{BarType, DataType, option_chain::StrikeRange},
-    enums::BookType,
+    enums::{BookType, GreeksConvention},
     identifiers::{ClientId, InstrumentId, OptionSeriesId, Venue},
 };
 use serde::{Deserialize, Serialize};
@@ -1342,7 +1342,7 @@ impl SubscribeOptionChain {
             check_positive_u64(interval, "snapshot_interval_ms")?;
         }
 
-        Ok(Self {
+        let command = Self {
             series_id,
             strike_range,
             snapshot_interval_ms,
@@ -1352,7 +1352,27 @@ impl SubscribeOptionChain {
             venue,
             correlation_id: None,
             params,
-        })
+        };
+        command.greeks_convention()?;
+        Ok(command)
+    }
+    /// Returns the requested Greeks convention, if specified.
+    ///
+    /// # Errors
+    /// Returns an error if the parameter is not a supported convention string.
+    pub fn greeks_convention(&self) -> CorrectnessResult<Option<GreeksConvention>> {
+        let key = "greeks_convention";
+        let Some(params) = self.params.as_ref().filter(|p| p.contains_key(key)) else {
+            return Ok(None);
+        };
+        params
+            .get_str(key)
+            .and_then(|raw| raw.parse::<GreeksConvention>().ok())
+            .map(Some)
+            .ok_or_else(|| CorrectnessError::PredicateViolation {
+                message: "greeks_convention must be one string: BLACK_SCHOLES or PRICE_ADJUSTED"
+                    .to_string(),
+            })
     }
 }
 
@@ -1420,6 +1440,30 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "invalid u64 for 'snapshot_interval_ms' not positive, was 0",
+        );
+    }
+    #[test]
+    fn test_option_chain_rejects_invalid_greeks_convention() {
+        let series_id = OptionSeriesId::new_derived(
+            Venue::from("DERIBIT"),
+            "BTC".into(),
+            "USD".into(),
+            UnixNanos::from(37),
+        );
+        let params =
+            Params::new([("greeks_convention".to_string(), serde_json::json!("BOTH"))].into());
+        assert!(
+            SubscribeOptionChain::new(
+                series_id,
+                StrikeRange::Fixed(vec![]),
+                None,
+                UUID4::new(),
+                UnixNanos::from(19),
+                None,
+                Some(Venue::from("DERIBIT")),
+                Some(params)
+            )
+            .is_err()
         );
     }
 }

@@ -24,7 +24,7 @@ use std::{
     ops::{Deref, DerefMut},
 };
 
-use ahash::AHashSet;
+use ahash::{AHashMap, AHashSet};
 use indexmap::IndexMap;
 #[cfg(feature = "defi")]
 use nautilus_common::messages::defi::DefiSubscribeCommand;
@@ -46,10 +46,12 @@ use nautilus_common::{
         UnsubscribeTrades, ensure_routable_bar_types, ensure_routable_instrument_ids,
     },
 };
+use nautilus_core::Params;
 #[cfg(feature = "defi")]
 use nautilus_model::defi::Blockchain;
 use nautilus_model::{
     data::{BarType, DataType},
+    enums::GreeksConvention,
     identifiers::{ClientId, InstrumentId, Venue},
 };
 
@@ -84,6 +86,8 @@ pub struct DataClientAdapter {
     pub subscriptions_index_prices: AHashSet<InstrumentId>,
     pub subscriptions_funding_rates: AHashSet<InstrumentId>,
     pub subscriptions_option_greeks: AHashSet<InstrumentId>,
+    pub(crate) subscriptions_option_greeks_conventions:
+        AHashMap<InstrumentId, Option<AHashSet<GreeksConvention>>>,
     subscriptions_active: SubscriptionRegistry<SubscriptionKey, SubscribeCommand>,
     #[cfg(feature = "defi")]
     pub(crate) subscriptions_active_defi:
@@ -166,6 +170,7 @@ impl DataClientAdapter {
             subscriptions_index_prices: AHashSet::new(),
             subscriptions_funding_rates: AHashSet::new(),
             subscriptions_option_greeks: AHashSet::new(),
+            subscriptions_option_greeks_conventions: AHashMap::new(),
             subscriptions_bars: AHashSet::new(),
             subscriptions_instrument_status: AHashSet::new(),
             subscriptions_instrument_close: AHashSet::new(),
@@ -382,7 +387,14 @@ impl DataClientAdapter {
             SubscribeCommand::FundingRates(cmd) => !cmd.instrument_ids.is_empty() && cmd.instrument_ids.iter().all(|id| self.subscriptions_funding_rates.contains(id)),
             SubscribeCommand::InstrumentStatus(cmd) => !cmd.instrument_ids.is_empty() && cmd.instrument_ids.iter().all(|id| self.subscriptions_instrument_status.contains(id)),
             SubscribeCommand::InstrumentClose(cmd) => !cmd.instrument_ids.is_empty() && cmd.instrument_ids.iter().all(|id| self.subscriptions_instrument_close.contains(id)),
-            SubscribeCommand::OptionGreeks(cmd) => !cmd.instrument_ids.is_empty() && cmd.instrument_ids.iter().all(|id| self.subscriptions_option_greeks.contains(id)),
+            SubscribeCommand::OptionGreeks(cmd) => {
+                let req = Self::requested_greeks_conventions(cmd.params.as_ref());
+                !cmd.instrument_ids.is_empty()
+                    && cmd
+                        .instrument_ids
+                        .iter()
+                        .all(|id| self.is_option_greeks_satisfied(id, &req))
+            }
             SubscribeCommand::BookSnapshots(_) | SubscribeCommand::OptionChain(_) => self.subscriptions_active.contains(&SubscriptionKey::from_subscribe(cmd)),
         }
     }
@@ -402,6 +414,7 @@ impl DataClientAdapter {
         self.subscriptions_index_prices.clear();
         self.subscriptions_funding_rates.clear();
         self.subscriptions_option_greeks.clear();
+        self.subscriptions_option_greeks_conventions.clear();
         self.subscriptions_active.clear();
 
         #[cfg(feature = "defi")]
@@ -1062,22 +1075,111 @@ impl DataClientAdapter {
         )
     }
 
+    fn requested_greeks_conventions(
+        params: Option<&Params>,
+    ) -> Option<AHashSet<GreeksConvention>> {
+        let value = params.and_then(|p| p.get("greeks_convention"))?;
+        let mut requested = AHashSet::new();
+        match value {
+            serde_json::Value::String(raw) => {
+                if let Ok(convention) = raw.parse::<GreeksConvention>() {
+                    requested.insert(convention);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    if let Some(raw) = item.as_str()
+                        && let Ok(convention) = raw.parse::<GreeksConvention>()
+                    {
+                        requested.insert(convention);
+                    }
+                }
+            }
+            _ => {}
+        }
+        if requested.is_empty()
+            || (requested.contains(&GreeksConvention::BlackScholes)
+                && requested.contains(&GreeksConvention::PriceAdjusted))
+        {
+            None
+        } else {
+            Some(requested)
+        }
+    }
+
+    fn is_option_greeks_satisfied(
+        &self,
+        id: &InstrumentId,
+        req: &Option<AHashSet<GreeksConvention>>,
+    ) -> bool {
+        if !self.subscriptions_option_greeks.contains(id) {
+            return false;
+        }
+        match (self.subscriptions_option_greeks_conventions.get(id), req) {
+            (Some(None), _) => true,
+            (Some(Some(active)), Some(requested)) => requested.is_subset(active),
+            _ => false,
+        }
+    }
+
     /// Subscribes to option greeks for an instrument, updating internal state and forwarding to the client.
     ///
     /// # Errors
     ///
     /// Returns an error if the underlying client subscribe operation fails.
     fn subscribe_option_greeks(&mut self, cmd: &SubscribeOptionGreeks) -> anyhow::Result<()> {
-        Self::subscribe_batch(
-            &mut self.subscriptions_option_greeks,
-            &cmd.instrument_ids,
-            "option greeks",
-            |partial| &partial.instrument_ids_accepted,
-            |ids| {
-                self.client
-                    .subscribe_option_greeks(cmd.with_instrument_ids(ids))
-            },
-        )
+        let req = Self::requested_greeks_conventions(cmd.params.as_ref());
+        let ids: Vec<_> = cmd
+            .instrument_ids
+            .iter()
+            .copied()
+            .filter(|id| !self.is_option_greeks_satisfied(id, &req))
+            .collect();
+
+        if ids.is_empty() {
+            return Ok(());
+        }
+
+        let result = self
+            .client
+            .subscribe_option_greeks(cmd.with_instrument_ids(&ids));
+
+        let reported: AHashSet<_> = match &result {
+            Ok(()) => AHashSet::new(),
+            Err(e) => e
+                .downcast_ref::<SubscriptionError>()
+                .map_or(&[][..], |partial| &partial.instrument_ids_accepted)
+                .iter()
+                .copied()
+                .collect(),
+        };
+
+        for id in ids
+            .into_iter()
+            .filter(|id| result.is_ok() || reported.contains(id))
+        {
+            if self.subscriptions_option_greeks.insert(id) {
+                log_info!("Subscribed {id} option greeks", color = LogColor::Blue);
+            }
+            let next = match (self.subscriptions_option_greeks_conventions.get(&id), &req) {
+                (None, Some(r)) => Some(r.clone()),
+                (None, None) | (_, None) | (Some(None), _) => None,
+                (Some(Some(cur)), Some(added)) => {
+                    let mut merged = cur.clone();
+                    merged.extend(added.iter().copied());
+                    if merged.contains(&GreeksConvention::BlackScholes)
+                        && merged.contains(&GreeksConvention::PriceAdjusted)
+                    {
+                        None
+                    } else {
+                        Some(merged)
+                    }
+                }
+            };
+            self.subscriptions_option_greeks_conventions.insert(id, next);
+        }
+
+        result
     }
 
     /// Unsubscribes from option greeks for an instrument, updating internal state and forwarding to the client.
@@ -1086,7 +1188,7 @@ impl DataClientAdapter {
     ///
     /// Returns an error if the underlying client unsubscribe operation fails.
     fn unsubscribe_option_greeks(&mut self, cmd: &UnsubscribeOptionGreeks) -> anyhow::Result<()> {
-        Self::unsubscribe_batch(
+        let result = Self::unsubscribe_batch(
             &mut self.subscriptions_option_greeks,
             &cmd.instrument_ids,
             "option greeks",
@@ -1095,7 +1197,10 @@ impl DataClientAdapter {
                 self.client
                     .unsubscribe_option_greeks(&cmd.with_instrument_ids(ids))
             },
-        )
+        );
+        self.subscriptions_option_greeks_conventions
+            .retain(|id, _| self.subscriptions_option_greeks.contains(id));
+        result
     }
 
     pub(crate) fn execute_tracked_subscribe<T>(

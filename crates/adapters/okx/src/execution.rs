@@ -2332,51 +2332,38 @@ impl ExecutionClient for OKXExecutionClient {
     }
 
     fn submit_order_list(&self, cmd: SubmitOrderList) -> anyhow::Result<()> {
-        if self.http_client.is_spread(cmd.instrument_id) {
-            let cache = self.core.cache();
+        let orders = self.core.get_orders_for_list(&cmd.order_list)?;
+        if orders
+            .iter()
+            .any(|order| self.http_client.is_spread(order.instrument_id()))
+        {
             let denied = OrderDeniedReason::UnsupportedOrderList {
                 detail: "spread instruments are not supported in order lists".to_string(),
             }
             .to_string();
 
-            for client_order_id in &cmd.order_list.client_order_ids {
-                let order = cache.try_order(client_order_id)?;
-                self.emitter.emit_order_denied(&order, &denied);
+            for order in &orders {
+                self.emitter.emit_order_denied(order, &denied);
             }
             return Ok(());
         }
-
-        let inst_type = okx_instrument_type_from_symbol(cmd.instrument_id.symbol.as_str());
-        let trade_mode = self.trade_mode_for_order(cmd.instrument_id, cmd.params.as_ref());
-
-        // Validate all orders before emitting any submitted events
-        let orders = self.core.get_orders_for_list(&cmd.order_list)?;
 
         // Pre-validate every order so an invalid leg denies the whole list atomically;
         // otherwise sibling legs would be left in the cache without a terminal event.
         let invalid: Vec<(ClientOrderId, OrderDeniedReason)> = orders
             .iter()
             .filter_map(|order| {
+                let id = order.instrument_id();
+                let trade_mode = self.trade_mode_for_order(id, cmd.params.as_ref());
+                let position_side = self.order_position_side(order, cmd.params.as_ref());
                 self.validate_order(
                     order,
                     trade_mode,
                     OrderSubmission::List,
                     cmd.params.as_ref(),
                 )
-                .and_then(|()| {
-                    self.validate_trade_mode(
-                        cmd.instrument_id,
-                        self.order_position_side(order, cmd.params.as_ref()),
-                        trade_mode,
-                    )
-                })
-                .and_then(|()| {
-                    validate_submit_position_id(
-                        cmd.instrument_id,
-                        self.order_position_side(order, cmd.params.as_ref()),
-                        cmd.position_id,
-                    )
-                })
+                .and_then(|()| self.validate_trade_mode(id, position_side, trade_mode))
+                .and_then(|()| validate_submit_position_id(id, position_side, cmd.position_id))
                 .err()
                 .map(|reason| (order.client_order_id(), reason))
             })
@@ -2407,10 +2394,12 @@ impl ExecutionClient for OKXExecutionClient {
 
         for order in &orders {
             let context = OrderContext::from(order);
+            let id = order.instrument_id();
+            let trade_mode = self.trade_mode_for_order(id, cmd.params.as_ref());
 
             batch_orders.push((
-                inst_type,
-                cmd.instrument_id,
+                okx_instrument_type_from_symbol(id.symbol.as_str()),
+                id,
                 trade_mode,
                 context.identity.client_order_id,
                 context.identity.order_side,
@@ -2440,8 +2429,7 @@ impl ExecutionClient for OKXExecutionClient {
         let emitter = self.emitter.clone();
         let clock = self.clock;
         let instrument_id = cmd.instrument_id;
-        let strategy_id = cmd.strategy_id;
-        let client_order_ids: Vec<_> = cmd.order_list.client_order_ids;
+        let identities: Vec<_> = orders.iter().map(OrderIdentity::from).collect();
         let dispatch_state = Arc::clone(&self.ws_dispatch_state);
 
         self.spawn_task("batch_submit_orders", async move {
@@ -2454,12 +2442,12 @@ impl ExecutionClient for OKXExecutionClient {
                     CommandFailure::NotSent(reason) => {
                         let ts_event = clock.get_time_ns();
 
-                        for cid in &client_order_ids {
-                            dispatch_state.order_identities.remove(cid);
+                        for identity in &identities {
+                            dispatch_state.order_identities.remove(&identity.client_order_id);
                             emitter.emit_order_rejected_event(
-                                strategy_id,
-                                instrument_id,
-                                *cid,
+                                identity.strategy_id,
+                                identity.instrument_id,
+                                identity.client_order_id,
                                 &reason,
                                 ts_event,
                                 false,
@@ -2469,7 +2457,7 @@ impl ExecutionClient for OKXExecutionClient {
                     CommandFailure::Ambiguous(reason) | CommandFailure::VenueRejected(reason) => {
                         log::warn!(
                             "Ambiguous batch submit failure for {} orders on {instrument_id}, awaiting reconciliation: {reason}",
-                            client_order_ids.len()
+                            identities.len()
                         );
                     }
                 }
@@ -2905,6 +2893,11 @@ impl OKXExecutionClient {
         }
 
         if matches!(submission, OrderSubmission::List) {
+            if params.is_some_and(|p| p.contains_key("px_usd") || p.contains_key("px_vol")) {
+                return Err(OrderDeniedReason::UnsupportedOrderList {
+                    detail: "px_usd and px_vol are not supported in order lists".to_string(),
+                });
+            }
             if OKX_CONDITIONAL_ORDER_TYPES.contains(&order.order_type()) {
                 return Err(OrderDeniedReason::UnsupportedOrderList {
                     detail: format!(
@@ -8685,5 +8678,201 @@ mod tests {
             rx.try_recv().unwrap_err(),
             tokio::sync::mpsc::error::TryRecvError::Empty
         );
+    }
+    #[rstest]
+    #[case("px_usd")]
+    #[case("px_vol")]
+    fn test_submit_order_list_denies_alternative_pricing_atomically(#[case] key: &str) {
+        let (mut client, cache) = build_test_exec_client_with_cache();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        client.emitter.set_sender(tx);
+        let id = InstrumentId::from("ETH-USDT-SWAP.OKX");
+        let orders: Vec<_> = (0..2)
+            .map(|i| {
+                OrderTestBuilder::new(OrderType::Limit)
+                    .instrument_id(id)
+                    .client_order_id(ClientOrderId::from(format!("OPRICE{i}")))
+                    .side(OrderSide::Buy)
+                    .price(Price::from("123.45"))
+                    .quantity(Quantity::from("2"))
+                    .build()
+            })
+            .collect();
+        for order in &orders {
+            cache
+                .borrow_mut()
+                .add_order(order.clone(), None, Some(*OKX_CLIENT_ID), false)
+                .unwrap();
+        }
+        let list = OrderList::new(
+            OrderListId::from("OL-PRICE"),
+            id,
+            orders[0].strategy_id(),
+            orders.iter().map(Order::client_order_id).collect(),
+            UnixNanos::default(),
+        );
+        let command = SubmitOrderList::new(
+            client.core.trader_id,
+            Some(*OKX_CLIENT_ID),
+            orders[0].strategy_id(),
+            list,
+            orders.iter().map(OrderInitialized::from).collect(),
+            None,
+            None,
+            Some(Params::new(
+                [(key.to_string(), serde_json::json!(1.0))].into(),
+            )),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+        );
+        client.submit_order_list(command).unwrap();
+        for order in orders {
+            let ExecutionEvent::Order(OrderEventAny::Denied(denied)) = rx.try_recv().unwrap()
+            else {
+                panic!("expected denial");
+            };
+            assert_eq!(denied.client_order_id, order.client_order_id());
+        }
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn test_submit_order_list_routes_distinct_option_strikes_on_wire() {
+        let (request_tx, mut request_rx) = tokio::sync::mpsc::unbounded_channel();
+        let router = Router::new().route(
+            "/ws",
+            get(move |ws: WebSocketUpgrade| {
+                let tx = request_tx.clone();
+                async move {
+                    ws.on_upgrade(move |mut socket| async move {
+                        while let Some(Ok(Message::Text(text))) = socket.next().await {
+                            let request: Value = serde_json::from_str(&text).unwrap();
+                            if request["op"] == "login" {
+                                let response = serde_json::json!({
+                                    "event": "login",
+                                    "code": "0",
+                                    "msg": "",
+                                    "connId": "test"
+                                });
+                                socket
+                                    .send(Message::Text(response.to_string().into()))
+                                    .await
+                                    .unwrap();
+                            } else {
+                                tx.send(request).unwrap();
+                            }
+                        }
+                    })
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+
+        let (mut client, cache) = build_test_exec_client_with_cache();
+        client.position_mode = OKXPositionMode::NetMode;
+        client.trade_mode = OKXTradeMode::Cross;
+        client.ws_private = OKXWebSocketClient::with_credentials(
+            Some(format!("ws://{address}/ws")),
+            Some("key".into()),
+            Some("secret".into()),
+            Some("pass".into()),
+            Some(client.core.account_id),
+            None,
+            None,
+            client.config.transport_backend,
+            None,
+        )
+        .unwrap();
+
+        let response: Value = serde_json::from_str(include_str!(
+            "../test_data/http_get_instruments_option.json"
+        ))
+        .unwrap();
+        let opt_0_model: OKXInstrument =
+            serde_json::from_value(response["data"][0].clone()).unwrap();
+        let opt_1_model: OKXInstrument =
+            serde_json::from_value(response["data"][2].clone()).unwrap();
+        let opt_0 = parse_instrument_any(&opt_0_model, None, None, UnixNanos::default())
+            .unwrap()
+            .unwrap();
+        let opt_1 = parse_instrument_any(&opt_1_model, None, None, UnixNanos::default())
+            .unwrap()
+            .unwrap();
+        client.on_instrument(opt_0.clone());
+        client.on_instrument(opt_1.clone());
+        client.ws_private.cache_inst_id_codes([
+            (opt_0.raw_symbol().inner(), 51001),
+            (opt_1.raw_symbol().inner(), 51002),
+        ]);
+        client.ws_private.connect().await.unwrap();
+        client.ws_private.wait_until_active(5.0).await.unwrap();
+
+        let (event_tx, _event_rx) = tokio::sync::mpsc::unbounded_channel();
+        client.emitter.set_sender(event_tx);
+
+        let order_0 = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(opt_0.id())
+            .client_order_id(ClientOrderId::from("OOPTSTRIKE0"))
+            .side(OrderSide::Buy)
+            .price(Price::from("0.0500"))
+            .quantity(Quantity::from("1"))
+            .build();
+        let order_1 = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(opt_1.id())
+            .client_order_id(ClientOrderId::from("OOPTSTRIKE1"))
+            .side(OrderSide::Sell)
+            .price(Price::from("0.0300"))
+            .quantity(Quantity::from("2"))
+            .build();
+        for order in [&order_0, &order_1] {
+            cache
+                .borrow_mut()
+                .add_order(order.clone(), None, Some(*OKX_CLIENT_ID), false)
+                .unwrap();
+        }
+
+        let list = OrderList::new(
+            OrderListId::from("OL-OPT-STRIKES"),
+            opt_0.id(),
+            order_0.strategy_id(),
+            vec![order_0.client_order_id(), order_1.client_order_id()],
+            UnixNanos::default(),
+        );
+        let cmd = SubmitOrderList::new(
+            client.core.trader_id,
+            Some(*OKX_CLIENT_ID),
+            order_0.strategy_id(),
+            list,
+            vec![
+                OrderInitialized::from(&order_0),
+                OrderInitialized::from(&order_1),
+            ],
+            None,
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+        );
+        client.submit_order_list(cmd).unwrap();
+
+        let request = tokio::time::timeout(Duration::from_secs(5), request_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(request["op"], "batch-orders");
+        assert_eq!(request["args"][0]["instIdCode"], 51001);
+        assert_eq!(request["args"][0]["clOrdId"], "OOPTSTRIKE0");
+        assert_eq!(request["args"][1]["instIdCode"], 51002);
+        assert_eq!(request["args"][1]["clOrdId"], "OOPTSTRIKE1");
+
+        client.disconnect().await.unwrap();
+        server.abort();
     }
 }

@@ -36,7 +36,7 @@ use nautilus_common::{
 use nautilus_core::{DurationNanos, UUID4, correctness::FAILED};
 use nautilus_model::{
     data::{QuoteTick, option_chain::OptionGreeks},
-    enums::OptionKind,
+    enums::{GreeksConvention, OptionKind},
     identifiers::{ClientId, InstrumentId, OptionSeriesId, Venue},
     instruments::Instrument,
     types::Price,
@@ -93,6 +93,7 @@ impl OptionChainManager {
         client: Option<&mut DataClientAdapter>,
         initial_atm_price: Option<Price>,
         deferred_cmd_queue: DeferredCommandQueue,
+        greeks_convention: Option<GreeksConvention>,
     ) -> Rc<RefCell<Self>> {
         let topic = switchboard::get_option_chain_topic(series_id);
         let instruments = Self::resolve_instruments(cache, &series_id);
@@ -109,8 +110,13 @@ impl OptionChainManager {
             tracker.set_initial_price(price);
             log::info!("Pre-populated ATM with forward price: {price}");
         }
-        let aggregator =
-            OptionChainAggregator::new(series_id, cmd.strike_range.clone(), tracker, instruments);
+        let aggregator = OptionChainAggregator::new_with_greeks_convention(
+            series_id,
+            cmd.strike_range.clone(),
+            tracker,
+            instruments,
+            greeks_convention,
+        );
 
         // Initial active set for msgbus handlers (subset of all instruments).
         // When ATM is unknown (ATM-based ranges), this is empty - deferred until bootstrap.
@@ -390,6 +396,9 @@ impl OptionChainManager {
     /// Also updates the ATM tracker from the reference price when one is available,
     /// and triggers deferred bootstrap on the first arrival.
     pub fn handle_greeks(&mut self, greeks: &OptionGreeks) {
+        if !self.aggregator.accepts_greeks(greeks) {
+            return;
+        }
         if self.aggregator.is_expired(greeks.ts_event) {
             log::warn!(
                 "Dropping greeks for {}, series {} expired",
@@ -915,6 +924,12 @@ mod tests {
     }
 
     fn make_option_chain_manager() -> (OptionChainManager, DeferredCommandQueue) {
+        make_option_chain_manager_with_convention(None)
+    }
+
+    fn make_option_chain_manager_with_convention(
+        convention: Option<GreeksConvention>,
+    ) -> (OptionChainManager, DeferredCommandQueue) {
         let series_id = make_series_id();
         let topic = switchboard::get_option_chain_topic(series_id);
 
@@ -930,7 +945,7 @@ mod tests {
         }
 
         let tracker = AtmTracker::new();
-        let aggregator = OptionChainAggregator::new(
+        let aggregator = OptionChainAggregator::new_with_greeks_convention(
             series_id,
             StrikeRange::AtmRelative {
                 strikes_above: 1,
@@ -938,6 +953,7 @@ mod tests {
             },
             tracker,
             instruments,
+            convention,
         );
         let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
         let queue = make_test_queue();
@@ -956,6 +972,21 @@ mod tests {
             raw_mode: false,
         };
         (manager, queue)
+    }
+
+    #[test]
+    fn test_wrong_convention_does_not_bootstrap() {
+        let (mut manager, queue) =
+            make_option_chain_manager_with_convention(Some(GreeksConvention::PriceAdjusted));
+        let greeks = OptionGreeks {
+            instrument_id: InstrumentId::from("BTC-20240101-50000-C.DERIBIT"),
+            underlying_price: Some(50000.0),
+            convention: GreeksConvention::BlackScholes,
+            ..Default::default()
+        };
+        manager.handle_greeks(&greeks);
+        assert!(!manager.is_bootstrapped());
+        assert!(queue.borrow().is_empty());
     }
 
     fn bootstrap_via_greeks(manager: &mut OptionChainManager) {

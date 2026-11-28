@@ -371,12 +371,14 @@ fn test_unsent_batch_submit_send_failure_resolves_every_order() {
     let cid_2 = ClientOrderId::new("O-batch-send-failure-2");
     let (emitter, mut rx) = test_emitter();
     let state = WsDispatchState::default();
-    for cid in [cid_1, cid_2] {
+    let id_1 = InstrumentId::from("BTC-USD-270101-50000-C.OKX");
+    let id_2 = InstrumentId::from("BTC-USD-270101-60000-C.OKX");
+    for (cid, instrument_id) in [(cid_1, id_1), (cid_2, id_2)] {
         state.order_identities.insert(
             cid,
             OrderIdentity {
                 client_order_id: cid,
-                instrument_id: InstrumentId::from("ETH-USDT-SWAP.OKX"),
+                instrument_id,
                 strategy_id: StrategyId::from("STRATEGY-001"),
                 order_side: OrderSide::Buy,
                 order_type: OrderType::Limit,
@@ -397,11 +399,11 @@ fn test_unsent_batch_submit_send_failure_resolves_every_order() {
 
     let events = drain_events(&mut rx);
 
-    for cid in [cid_1, cid_2] {
+    for (cid, instrument_id) in [(cid_1, id_1), (cid_2, id_2)] {
         assert!(
             contains_order_event(&events, |event| matches!(
                 event,
-                OrderEventAny::Rejected(rejected) if rejected.client_order_id == cid
+                OrderEventAny::Rejected(rejected) if rejected.client_order_id == cid && rejected.instrument_id == instrument_id
             )),
             "unsent batch submit should reject {cid}: {events:?}"
         );

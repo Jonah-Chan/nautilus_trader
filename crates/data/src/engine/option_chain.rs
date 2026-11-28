@@ -14,6 +14,7 @@
 // -------------------------------------------------------------------------------------------------
 
 use nautilus_core::correctness::check_valid_string_utf8;
+use nautilus_model::enums::GreeksConvention;
 
 use super::{
     ClientId, DataEngine, Debug, DeferredCommand, DurationNanos, Instrument, InstrumentAny,
@@ -276,7 +277,11 @@ impl DataEngine {
         log::info!("Proactively torn down expired option chain {series_id}");
     }
 
-    pub(super) fn subscribe_option_chain(&mut self, cmd: &SubscribeOptionChain) {
+    pub(super) fn subscribe_option_chain(
+        &mut self,
+        cmd: &SubscribeOptionChain,
+        convention: Option<GreeksConvention>,
+    ) {
         if !cmd.series_id.is_derived() {
             log::error!(
                 "Cannot subscribe option chain {}: explicit reference instruments are unsupported",
@@ -345,6 +350,7 @@ impl DataEngine {
                 request_id,
                 PendingOptionChainRequest {
                     command: cmd.clone(),
+                    convention,
                     sample_instrument_id: instrument_id,
                     deadline_ns,
                 },
@@ -368,7 +374,7 @@ impl DataEngine {
             return;
         }
 
-        self.create_option_chain_manager(cmd, None);
+        self.create_option_chain_manager(cmd, None, convention);
     }
 
     fn schedule_option_chain_reference_price_timeout(&self) -> bool {
@@ -494,6 +500,7 @@ impl DataEngine {
         &mut self,
         cmd: &SubscribeOptionChain,
         initial_atm_price: Option<Price>,
+        convention: Option<GreeksConvention>,
     ) -> Rc<RefCell<OptionChainManager>> {
         let series_id = cmd.series_id;
         let cache = Rc::clone(&self.cache);
@@ -512,6 +519,7 @@ impl DataEngine {
                 client,
                 initial_atm_price,
                 deferred_cmd_queue,
+                convention,
             )
         };
 
@@ -532,7 +540,7 @@ impl DataEngine {
         let cmd = pending.command;
         let series_id = cmd.series_id;
         let instrument_id = pending.sample_instrument_id;
-        let manager = self.create_option_chain_manager(&cmd, None);
+        let manager = self.create_option_chain_manager(&cmd, None, pending.convention);
 
         let Some(client_id) = manager.borrow().client_id() else {
             return;
@@ -752,7 +760,7 @@ impl DataEngine {
         }
 
         if resp.price.is_some() {
-            self.create_option_chain_manager(&pending.command, resp.price);
+            self.create_option_chain_manager(&pending.command, resp.price, pending.convention);
         } else {
             self.create_option_chain_manager_with_greeks_bootstrap(pending);
         }
@@ -783,6 +791,7 @@ impl OptionChainBootstrapper {
 #[derive(Debug)]
 pub(super) struct PendingOptionChainRequest {
     command: SubscribeOptionChain,
+    convention: Option<GreeksConvention>,
     sample_instrument_id: InstrumentId,
     deadline_ns: UnixNanos,
 }

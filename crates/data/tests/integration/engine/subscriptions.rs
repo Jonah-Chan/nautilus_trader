@@ -2998,6 +2998,134 @@ fn test_execute_subscribe_option_greeks(
 }
 
 #[rstest]
+fn test_execute_subscribe_option_greeks_widens_conventions(
+    audusd_sim: CurrencyPair,
+    data_engine: Rc<RefCell<DataEngine>>,
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    let mut data_engine = data_engine.borrow_mut();
+    let recorder: Rc<RefCell<Vec<DataCommand>>> = Rc::new(RefCell::new(Vec::new()));
+    register_mock_client(
+        clock,
+        cache,
+        client_id,
+        venue,
+        None,
+        &recorder,
+        &mut data_engine,
+    );
+
+    let bs_params = nautilus_core::Params::new(
+        [(
+            "greeks_convention".to_string(),
+            serde_json::json!("BLACK_SCHOLES"),
+        )]
+        .into(),
+    );
+    let pa_params = nautilus_core::Params::new(
+        [(
+            "greeks_convention".to_string(),
+            serde_json::json!("PRICE_ADJUSTED"),
+        )]
+        .into(),
+    );
+    let dual_params = nautilus_core::Params::new(
+        [(
+            "greeks_convention".to_string(),
+            serde_json::json!(["BLACK_SCHOLES", "PRICE_ADJUSTED"]),
+        )]
+        .into(),
+    );
+
+    let sub_bs = SubscribeOptionGreeks::new(
+        audusd_sim.id,
+        Some(client_id),
+        Some(venue),
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        Some(bs_params),
+    );
+    data_engine.execute(DataCommand::Subscribe(SubscribeCommand::OptionGreeks(
+        sub_bs.clone(),
+    )));
+    assert_eq!(recorder.borrow().len(), 1);
+
+    // Duplicate single-convention request is deduplicated.
+    data_engine.execute(DataCommand::Subscribe(SubscribeCommand::OptionGreeks(
+        sub_bs.clone(),
+    )));
+    assert_eq!(recorder.borrow().len(), 1);
+
+    // Widening request for PRICE_ADJUSTED forwards to client.
+    let sub_pa = SubscribeOptionGreeks::new(
+        audusd_sim.id,
+        Some(client_id),
+        Some(venue),
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        Some(pa_params),
+    );
+    data_engine.execute(DataCommand::Subscribe(SubscribeCommand::OptionGreeks(sub_pa)));
+    assert_eq!(recorder.borrow().len(), 2);
+
+    // Once both conventions are active, a dual-convention request is satisfied cleanly.
+    let sub_dual = SubscribeOptionGreeks::new(
+        audusd_sim.id,
+        Some(client_id),
+        Some(venue),
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        Some(dual_params),
+    );
+    data_engine.execute(DataCommand::Subscribe(SubscribeCommand::OptionGreeks(
+        sub_dual,
+    )));
+    assert_eq!(recorder.borrow().len(), 2);
+
+    for expected_len in [2, 2, 3] {
+        let unsub = UnsubscribeOptionGreeks::new(
+            audusd_sim.id,
+            Some(client_id),
+            Some(venue),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        );
+        data_engine.execute(DataCommand::Unsubscribe(UnsubscribeCommand::OptionGreeks(
+            unsub,
+        )));
+        assert_eq!(recorder.borrow().len(), expected_len);
+    }
+
+    let sub_bs_re = SubscribeOptionGreeks::new(
+        audusd_sim.id,
+        Some(client_id),
+        Some(venue),
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        Some(nautilus_core::Params::new(
+            [(
+                "greeks_convention".to_string(),
+                serde_json::json!("BLACK_SCHOLES"),
+            )]
+            .into(),
+        )),
+    );
+    data_engine.execute(DataCommand::Subscribe(SubscribeCommand::OptionGreeks(
+        sub_bs_re,
+    )));
+    assert_eq!(recorder.borrow().len(), 4);
+}
+
+#[rstest]
 fn test_unsubscribe_option_greeks_ignores_wildcard_observers(
     audusd_sim: CurrencyPair,
     data_engine: Rc<RefCell<DataEngine>>,

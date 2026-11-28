@@ -1106,7 +1106,8 @@ impl DataEngine {
                 }
             }
             SubscribeCommand::OptionChain(cmd) => {
-                self.subscribe_option_chain(cmd);
+                let convention = cmd.greeks_convention()?;
+                self.subscribe_option_chain(cmd, convention);
                 return Ok(None);
             }
             SubscribeCommand::Quotes(cmd) if self.subscribe_quotes(cmd)? => {
@@ -1352,6 +1353,7 @@ impl DataEngine {
     ) -> anyhow::Result<()> {
         let (dispatch, result) = match cmd {
             SubscribeCommand::OptionChain(command) => {
+                command.greeks_convention()?;
                 self.retain_external_option_chain(client_id, command, cmd);
                 (Some(cmd.clone()), Ok(()))
             }

@@ -3081,6 +3081,15 @@ impl OKXWebSocketClient {
                     builder.pos_side(OKXPositionSide::Net);
                 }
 
+                if inst_type == OKXInstrumentType::Option
+                    && matches!(ord_type, OrderType::Market | OrderType::MarketToLimit)
+                {
+                    return Err(OKXWsError::ClientError(
+                        "Market orders are not supported for OKX options, use Limit orders instead"
+                            .to_string(),
+                    ));
+                }
+
                 if rpi && ord_type != OrderType::Limit {
                     return Err(OKXWsError::ClientError(
                         "OKX RPI batch orders require limit orders".to_string(),

@@ -2515,15 +2515,16 @@ pub fn parse_option_instrument(
     })?;
     let multiplier = parse_multiplier_product(definition)?;
     let lot_size = size_increment;
-    let max_quantity = if definition.max_mkt_sz.is_empty() {
+    let (field, raw) = if definition.max_lmt_sz.is_empty() {
+        ("max_mkt_sz", definition.max_mkt_sz.as_str())
+    } else {
+        ("max_lmt_sz", definition.max_lmt_sz.as_str())
+    };
+    let max_quantity = if raw.is_empty() {
         None
     } else {
-        Some(Quantity::from_str(&definition.max_mkt_sz).map_err(|e| {
-            anyhow::anyhow!(
-                "Failed to parse `max_mkt_sz` '{}' for {}: {e}",
-                definition.max_mkt_sz,
-                definition.inst_id
-            )
+        Some(Quantity::from_str(raw).map_err(|e| {
+            anyhow::anyhow!("Failed to parse `{field}` '{raw}' for {}: {e}", definition.inst_id)
         })?)
     };
     let min_quantity = if definition.min_sz.is_empty() {
@@ -3970,11 +3971,37 @@ mod tests {
         assert_eq!(instrument.multiplier(), Quantity::from("0.01"));
         assert_eq!(instrument.lot_size(), Some(Quantity::from(1)));
         assert_eq!(instrument.min_quantity(), Some(Quantity::from(1)));
-        assert_eq!(instrument.max_quantity(), Some(Quantity::from(5000)));
+        assert_eq!(instrument.max_quantity(), Some(Quantity::from(1_000_000)));
         assert_eq!(instrument.max_notional(), None);
         assert_eq!(instrument.min_notional(), None);
         assert_eq!(instrument.max_price(), None);
         assert_eq!(instrument.min_price(), None);
+    }
+
+    #[rstest]
+    #[case("", "5000", Some(5000), None)]
+    #[case("", "", None, None)]
+    #[case("2", "5000", Some(2), None)]
+    #[case("2", "bad", Some(2), None)]
+    #[case("bad", "5000", None, Some("max_lmt_sz"))]
+    #[case("", "bad", None, Some("max_mkt_sz"))]
+    fn test_option_max_quantity(
+        #[case] limit: &str,
+        #[case] market: &str,
+        #[case] expected: Option<u64>,
+        #[case] error_field: Option<&str>,
+    ) {
+        let json_data = load_test_json("http_get_instruments_option.json");
+        let mut response: OKXResponse<OKXInstrument> = serde_json::from_str(&json_data).unwrap();
+        let definition = response.data.first_mut().unwrap();
+        definition.max_lmt_sz = limit.to_string();
+        definition.max_mkt_sz = market.to_string();
+        let result = parse_option_instrument(definition, None, None, UnixNanos::default());
+        if let Some(field) = error_field {
+            assert!(result.unwrap_err().to_string().contains(field));
+        } else {
+            assert_eq!(result.unwrap().max_quantity(), expected.map(Quantity::from));
+        }
     }
 
     #[rstest]

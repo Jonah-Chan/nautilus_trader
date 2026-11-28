@@ -2347,7 +2347,18 @@ impl DataClient for OKXDataClient {
         execute_instrument_subscriptions(&cmd.instrument_ids, |instrument_id| {
             let cmd = cmd.with_instrument_ids(instrument_id);
             let conventions = parse_greeks_conventions_from_params(cmd.params.as_ref());
-            self.option_greeks_subs.insert(instrument_id, conventions);
+            let mut already_subscribed = false;
+            self.option_greeks_subs.rcu(|m| {
+                already_subscribed = m.contains_key(&instrument_id);
+                if let Some(existing) = m.get_mut(&instrument_id) {
+                    existing.extend(conventions.iter().copied());
+                } else {
+                    m.insert(instrument_id, conventions.clone());
+                }
+            });
+            if already_subscribed {
+                return Ok(());
+            }
 
             let family = extract_inst_family(instrument_id.symbol.inner().as_str())?;
 
@@ -4007,6 +4018,43 @@ mod tests {
         let params = entry.map(|(key, value)| Params::new([(key.to_string(), value)].into()));
         let result = parse_greeks_conventions_from_params(params.as_ref());
         assert_eq!(result, expected);
+    }
+
+    #[rstest]
+    fn subscribe_option_greeks_widens_existing_subscription_conventions() {
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        replace_data_event_sender(sender);
+
+        let client_config = OKXDataClientConfig::default();
+        let mut client = OKXDataClient::new(*OKX_CLIENT_ID, client_config).unwrap();
+        let instrument_id = InstrumentId::from("BTC-USD-261127-90000-C.OKX");
+        client
+            .option_greeks_subs
+            .insert(instrument_id, only(OKXGreeksType::Bs));
+
+        let pa_params = Params::new(
+            [(
+                "greeks_convention".to_string(),
+                json!("PRICE_ADJUSTED"),
+            )]
+            .into(),
+        );
+        let cmd = SubscribeOptionGreeks::new(
+            instrument_id,
+            Some(*OKX_CLIENT_ID),
+            Some(*OKX_VENUE),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            Some(pa_params),
+        );
+        client.subscribe_option_greeks(cmd).unwrap();
+
+        assert_eq!(
+            client.option_greeks_subs.get_cloned(&instrument_id),
+            Some(both()),
+        );
+        assert!(client.option_summary_family_subs.lock().is_empty());
     }
 
     fn rpi_book_message(filename: &str) -> OKXWsMessage {
