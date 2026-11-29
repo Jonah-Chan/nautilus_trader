@@ -1643,6 +1643,70 @@ fn test_run_depth_check_fires_on_validate_false_path(crypto_perpetual_ethusdt: C
 }
 
 #[rstest]
+fn test_run_l2_mbp_allows_index_price_and_non_book_auxiliary_streams(
+    crypto_perpetual_ethusdt: CryptoPerpetual,
+) {
+    let mut engine = BacktestEngine::new(BacktestEngineConfig::default()).unwrap();
+    let venue_config = SimulatedVenueConfig::builder()
+        .venue(Venue::from("BINANCE"))
+        .oms_type(OmsType::Netting)
+        .account_type(AccountType::Margin)
+        .book_type(BookType::L2_MBP)
+        .starting_balances(vec![Money::from("1_000_000 USDT")])
+        .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
+        .build()
+        .unwrap();
+    engine.add_venue(venue_config).unwrap();
+
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt);
+    let instrument_id = instrument.id();
+    engine.add_instrument(&instrument).unwrap();
+
+    let index_id = InstrumentId::from("ETH.BINANCE");
+    let index_inst = IndexInstrument::builder()
+        .instrument_id(index_id)
+        .raw_symbol(Symbol::from("ETH"))
+        .currency(Currency::USD())
+        .price_precision(2)
+        .size_precision(0)
+        .price_increment(Price::from("0.01"))
+        .size_increment(Quantity::from(1))
+        .ts_event(UnixNanos::default())
+        .ts_init(UnixNanos::default())
+        .build()
+        .unwrap();
+    engine.add_instrument(&index_inst.into()).unwrap();
+
+    let data = vec![
+        bid_delta(instrument_id, "1000.00", 1, 1_000_000_000),
+        Data::MarkPrice(MarkPriceUpdate::new(
+            instrument_id,
+            Price::from("1000.05"),
+            UnixNanos::from(1_500_000_000),
+            UnixNanos::from(1_500_000_000),
+        )),
+        Data::FundingRate(FundingRateUpdate::new(
+            instrument_id,
+            dec!(0.0001),
+            Some(480),
+            Some(UnixNanos::from(2_000_000_000)),
+            UnixNanos::from(1_500_000_000),
+            UnixNanos::from(1_500_000_000),
+        )),
+        Data::IndexPrice(IndexPriceUpdate::new(
+            index_id,
+            Price::from("1000.00"),
+            UnixNanos::from(2_000_000_000),
+            UnixNanos::from(2_000_000_000),
+        )),
+    ];
+    engine.add_data(data, None, false, true).unwrap();
+
+    engine.run(None, None, None, false).unwrap();
+    assert_eq!(engine.get_result().iterations, 4);
+}
+
+#[rstest]
 fn test_add_data_tracks_global_ts_bounds_when_unsorted(crypto_perpetual_ethusdt: CryptoPerpetual) {
     // Two add_data calls with sort=false where neither first nor last element
     // is the global min/max. The engine must still pick the correct global

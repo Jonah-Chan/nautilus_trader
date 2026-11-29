@@ -531,7 +531,16 @@ impl BacktestEngine {
             }
 
             let instr_id = item.instrument_id();
-            self.has_data.insert(instr_id);
+            if !matches!(
+                item,
+                DataRef::Instrument(_)
+                    | DataRef::IndexPrice(_)
+                    | DataRef::OptionGreeks(_)
+                    | DataRef::MarkPrice(_)
+                    | DataRef::FundingRate(_)
+            ) {
+                self.has_data.insert(instr_id);
+            }
 
             if item.is_order_book_data() {
                 self.has_book_data.insert(instr_id);
@@ -771,6 +780,9 @@ impl BacktestEngine {
             }
 
             for instrument_id in exchange.instrument_ids() {
+                if exchange.is_index_instrument(instrument_id) {
+                    continue;
+                }
                 let has_data = self.has_data.contains(instrument_id);
                 let missing_book_data = !self.has_book_data.contains(instrument_id)
                     && !self.has_book_processed.contains(instrument_id);

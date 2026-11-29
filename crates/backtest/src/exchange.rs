@@ -390,6 +390,15 @@ impl SimulatedExchange {
         self.instruments.keys()
     }
 
+    /// Returns whether `instrument_id` is registered as a non-tradeable `IndexInstrument`.
+    #[must_use]
+    pub(crate) fn is_index_instrument(&self, instrument_id: &InstrumentId) -> bool {
+        matches!(
+            self.instruments.get(instrument_id),
+            Some(InstrumentAny::IndexInstrument(_))
+        )
+    }
+
     /// Returns whether `instrument` is already registered with this exchange, failing when its
     /// ID is registered with a different definition.
     ///
